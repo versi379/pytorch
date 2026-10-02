@@ -487,6 +487,146 @@ kernel void kernel_mul_mm<DTYPE, WDTYPE, DEQUANT_FUNC>(                  \
 INSTANTIATE_MM(float, char, get_scale_zero_q8);
 INSTANTIATE_MM(half, char, get_scale_zero_q8);
 INSTANTIATE_MM(bfloat, char, get_scale_zero_q8);
+
+// ------------------------------ int4 MM For M >= 7 ------------------------------------
+// Tiled like the int8 kernel above, but int4 scales and zeros vary along K by group, so the
+// weights are dequantized into T while loading into threadgroup memory and the result needs no
+// rescaling. Group sizes are multiples of BLOCK_SIZE_K, so a K block lies within one group.
+// B is the [N, K / 2] layout weight_to_int4pack writes: k = 2j in the low nibble of byte j.
+template <typename T, unsigned group_size>
+kernel void int4pack_mm_large_m(
+    device const T             * A              [[buffer(0)]],
+    device const uchar         * B              [[buffer(1)]],
+    device const T             * scalesAndZeros [[buffer(2)]],
+    device T                   * outputData     [[buffer(3)]],
+    constant uint3             & sizes          [[buffer(4)]],
+    threadgroup char           * shared_memory  [[threadgroup(0)]],
+    uint3                        tgpig          [[threadgroup_position_in_grid]],
+    uint                         tiitg          [[thread_index_in_threadgroup]],
+    uint                         sgitg          [[simdgroup_index_in_threadgroup]]) {
+    using T4 = typename BlockType<T>::type4;
+    using Tsimd8x8 = typename BlockType<T>::simdgroup_type8x8;
+    const uint32_t M = sizes.x;
+    const uint32_t K = sizes.y;
+    const uint32_t N = sizes.z;
+
+    threadgroup T * shared_memory_A = (threadgroup T *)(shared_memory);
+    threadgroup T * shared_memory_B = (threadgroup T *)(shared_memory + 8192);
+
+    const uint threadgroup_M = tgpig.x;
+    const uint threadgroup_N = tgpig.y;
+    const short n_rows_A = min(uint32_t(M - threadgroup_M * BLOCK_SIZE_M), uint32_t(BLOCK_SIZE_M));
+    const short n_rows_B = min(uint32_t(N - threadgroup_N * BLOCK_SIZE_N), uint32_t(BLOCK_SIZE_N));
+    const short thread_row_A = min(((short)tiitg / THREAD_PER_ROW_A), n_rows_A - 1);
+    const short thread_row_B = min(((short)tiitg / THREAD_PER_ROW_B), n_rows_B - 1);
+
+    Tsimd8x8 simdgroup_A[2];
+    Tsimd8x8 simdgroup_B[4];
+    simdgroup_float8x8 simdgroup_C[8];
+    for (short i = 0; i < 8; i++) {
+        simdgroup_C[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    device const T * a_ptr = A + ulong(K) * (threadgroup_M * BLOCK_SIZE_M + thread_row_A)
+        + BLOCK_SIZE_K / THREAD_PER_ROW_A * (tiitg % THREAD_PER_ROW_A);
+    // Each thread dequantizes 16 consecutive k of one row of B, 8 bytes, per K block.
+    const uint n = threadgroup_N * BLOCK_SIZE_N + thread_row_B;
+    const uint k_offset = BLOCK_SIZE_K / THREAD_PER_ROW_B * (tiitg % THREAD_PER_ROW_B);
+    device const uint2 * b_ptr = (device const uint2 *)(B + ulong(n) * (K / 2) + k_offset / 2);
+    device const T * scale_zero_ptr = scalesAndZeros + 2 * n;
+
+    for (uint32_t loop_k = 0; loop_k < K; loop_k += BLOCK_SIZE_K) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint group = loop_k / group_size;
+        const float scale = float(scale_zero_ptr[2 * N * group]);
+        const float zero = float(scale_zero_ptr[2 * N * group + 1]) - 8.f * scale;
+        const uint2 packed = *b_ptr;
+        #pragma unroll(16)
+        for (short i = 0; i < 16; i++) {
+            const uint q = (packed[i / 8] >> (4 * (i % 8))) & 0xF;
+            // Same placement as the int8 kernel, so the outer product below is unchanged.
+            short sg_mat_grid_row_index = (tiitg % THREAD_PER_ROW_B) * THREAD_PER_ROW_B + i / 8;
+            short sg_mat_grid_col_index = tiitg / THREAD_PER_ROW_B / 8;
+            short row_offset = i % 8;
+            short col_offset = (tiitg / THREAD_PER_ROW_B) % 8;
+            short sb_offset = (sg_mat_grid_row_index * 8 + sg_mat_grid_col_index) * 64 + (row_offset * 8 + col_offset);
+            *(shared_memory_B + sb_offset) = T(scale * float(q) + zero);
+        }
+
+        #pragma unroll(2)
+        for (short i = 0; i < 2; i++) {
+            *((threadgroup T4 *)(shared_memory_A + (tiitg % THREAD_PER_ROW_A) * 8 * 32 + 8 * (tiitg / THREAD_PER_ROW_A)) + i) = *((device const T4 *)a_ptr + i);
+        }
+
+        a_ptr += BLOCK_SIZE_K;
+        b_ptr += BLOCK_SIZE_K / 2 / sizeof(uint2);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup T * simdgroup_A_ptr = (shared_memory_A + THREAD_MAT_M * SG_MAT_SIZE * (sgitg / 2));
+        threadgroup T * simdgroup_B_ptr = (shared_memory_B + THREAD_MAT_N * SG_MAT_SIZE * (sgitg % 2));
+
+        #pragma unroll(4)
+        for (short ik = 0; ik < BLOCK_SIZE_K / 8; ik++) {
+            #pragma unroll(4)
+            for (short i = 0; i < 4; i++) {
+                simdgroup_load(simdgroup_B[i], simdgroup_B_ptr + SG_MAT_SIZE * i);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll(2)
+            for (short i = 0; i < 2; i++) {
+                simdgroup_load(simdgroup_A[i], simdgroup_A_ptr + SG_MAT_SIZE * i);
+            }
+
+            simdgroup_A_ptr += BLOCK_SIZE_M / SG_MAT_ROW * SG_MAT_SIZE;
+            simdgroup_B_ptr += BLOCK_SIZE_N / SG_MAT_ROW * SG_MAT_SIZE;
+
+            #pragma unroll(8)
+            for (short i = 0; i < 8; i++){
+                simdgroup_multiply_accumulate(simdgroup_C[i], simdgroup_A[i/4], simdgroup_B[i%4], simdgroup_C[i]);
+            }
+        }
+    }
+
+    // Stage the 32 x 64 result tile in threadgroup memory, then write it out row by row.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float * tile = (threadgroup float *)shared_memory;
+    threadgroup float * simdgroup_tile = tile + 32 * (sgitg & 1) + (16 * (sgitg >> 1)) * BLOCK_SIZE_N;
+    for (short i = 0; i < 8; i++) {
+        simdgroup_store(simdgroup_C[i], simdgroup_tile + 8 * (i % 4) + 8 * BLOCK_SIZE_N * (i / 4), BLOCK_SIZE_N);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device T * C = outputData + (BLOCK_SIZE_N * threadgroup_N) + ulong(BLOCK_SIZE_M * threadgroup_M) * N;
+    for (uint idx = tiitg; idx < uint(n_rows_A) * uint(n_rows_B); idx += 128) {
+        const uint row = idx / n_rows_B;
+        const uint col = idx % n_rows_B;
+        C[ulong(row) * N + col] = T(tile[row * BLOCK_SIZE_N + col]);
+    }
+}
+
+#define INSTANTIATE_INT4MM_LARGE_M(DTYPE, GSIZE)                                  \
+  template [[host_name("large_m_int4pack_mm_" #GSIZE "_" #DTYPE)]] kernel void   \
+  int4pack_mm_large_m<DTYPE, GSIZE>(                                             \
+      device const DTYPE * A [[buffer(0)]], device const uchar * B [[buffer(1)]], \
+      device const DTYPE * scalesAndZeros [[buffer(2)]],                         \
+      device DTYPE * outputData [[buffer(3)]],                                   \
+      constant uint3 & sizes [[buffer(4)]],                                      \
+      threadgroup char * shared_memory [[threadgroup(0)]],                       \
+      uint3 tgpig [[threadgroup_position_in_grid]],                              \
+      uint tiitg [[thread_index_in_threadgroup]],                                \
+      uint sgitg [[simdgroup_index_in_threadgroup]])
+
+#define INSTANTIATE_INT4MM_LARGE_M_ALL_GROUPS(DTYPE) \
+  INSTANTIATE_INT4MM_LARGE_M(DTYPE, 32);             \
+  INSTANTIATE_INT4MM_LARGE_M(DTYPE, 64);             \
+  INSTANTIATE_INT4MM_LARGE_M(DTYPE, 128);            \
+  INSTANTIATE_INT4MM_LARGE_M(DTYPE, 256)
+
+INSTANTIATE_INT4MM_LARGE_M_ALL_GROUPS(float);
+INSTANTIATE_INT4MM_LARGE_M_ALL_GROUPS(half);
+INSTANTIATE_INT4MM_LARGE_M_ALL_GROUPS(bfloat);
 // ------------------------------ int8 MM For M < 12 ------------------------------------
 /* Matrix vector multiplication, used for small M size for matrix multiplication as well.
 

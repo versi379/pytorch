@@ -11947,8 +11947,8 @@ class TestLinalgMPS(TestCaseMPS):
             run_test_main(A, hermitian)
             run_test_numpy(A, hermitian)
 
-    @parametrize("m", [1, 32, 64])
-    @parametrize("n", [48, 64])
+    @parametrize("m", [1, 7, 33, 64])
+    @parametrize("n", [48, 64, 200])
     @parametrize("q_group", [32, 64, 128, 256])
     @parametrize("num_groups", [1, 2])
     def test__int4_mm(self, m, n, q_group, num_groups):
@@ -11956,7 +11956,9 @@ class TestLinalgMPS(TestCaseMPS):
         inner_k_tiles = 2
 
         a_f32 = torch.rand((m, k), device="mps")
-        b_f32 = torch.rand((k, n), device="mps")
+        # A different range per group, so a kernel reading the wrong group's scale and zero is caught.
+        group_range = torch.arange(1, num_groups + 1, device="mps").repeat_interleave(q_group)
+        b_f32 = torch.rand((k, n), device="mps") * group_range[:, None]
 
         def convert_weight_to_int4pack(b):
             b_int32, b_scales_and_zeros = _group_quantize_tensor(
@@ -11966,15 +11968,17 @@ class TestLinalgMPS(TestCaseMPS):
             b_int4pack = torch._convert_weight_to_int4pack(
                 b_int32, inner_k_tiles
             )
+            # The 4-bit values as [n, k], from the two nibbles per byte (even k in the high one).
+            b_q = torch.stack([b_int32 >> 4, b_int32 & 0xF], dim=-1).flatten(-2).float()
 
-            return b_int4pack, b_scales_and_zeros
+            return b_int4pack, b_scales_and_zeros, b_q
 
         def weight_int4pack_mm(a, b_int4pack, b_scales_and_zeros):
             return torch._weight_int4pack_mm(
                 a, b_int4pack, q_group, b_scales_and_zeros
             )
 
-        b_int4pack, b_scales_and_zeros_f32 = convert_weight_to_int4pack(b_f32)
+        b_int4pack, b_scales_and_zeros_f32, b_q = convert_weight_to_int4pack(b_f32)
 
         for dtype in [torch.float16, torch.float32, torch.bfloat16]:
             a = a_f32.to(dtype=dtype)
@@ -11985,6 +11989,12 @@ class TestLinalgMPS(TestCaseMPS):
 
             mean_err = ((res - ref).abs() / ref).mean()
             self.assertLess(mean_err, 0.05)
+
+            # Against the dequantized weight, so only the kernel's own error is left.
+            scales, zeros = b_scales_and_zeros.float().unbind(-1)
+            b_dequant = (b_q - 8) * scales.t().repeat_interleave(q_group, 1) + zeros.t().repeat_interleave(q_group, 1)
+            tol = {torch.float32: 1e-4, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
+            self.assertEqual(res, torch.mm(a.float(), b_dequant.t()).to(dtype), atol=tol, rtol=tol)
 
     @parametrize("m", [1, 32, 64])
     @parametrize("k", [32, 64])

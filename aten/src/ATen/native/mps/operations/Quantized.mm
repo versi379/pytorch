@@ -98,6 +98,12 @@ Tensor _weight_int4pack_mm_mps(const Tensor& A, const Tensor& B, int64_t qGroupS
               ", 2]");
 
   auto C = at::empty({M, N}, A.options());
+  if (C.numel() == 0) {
+    return C;
+  }
+  if (K == 0) {
+    return C.zero_();
+  }
   MPSStream* mpsStream = getCurrentMPSStream();
   c10::metal::vec3<uint32_t> sizes = {static_cast<uint32_t>(M), static_cast<uint32_t>(K), static_cast<uint32_t>(N)};
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
@@ -108,12 +114,24 @@ Tensor _weight_int4pack_mm_mps(const Tensor& A, const Tensor& B, int64_t qGroupS
       }
 #endif
       id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
-      const std::string kernel = fmt::format("int4pack_mm_{}_{}", qGroupSize, scalarToMetalTypeString(A));
+      // The matrix-vector kernel reads all of B once per row of A, the tiled kernel once per 32 rows.
+      // The tiled one is faster from M = 7 (Qwen3-8B linear shapes, bf16, M4 Pro).
+      const bool large_m = M >= 7 && K % 32 == 0;
+      const std::string kernel =
+          fmt::format("{}int4pack_mm_{}_{}", large_m ? "large_m_" : "", qGroupSize, scalarToMetalTypeString(A));
       id<MTLComputePipelineState> quantizedPSO = lib.getPipelineStateForFunc(kernel);
       const auto maxThreadsPerGroup = static_cast<decltype(M)>([quantizedPSO maxTotalThreadsPerThreadgroup]);
       [computeEncoder setComputePipelineState:quantizedPSO];
       mtl_setArgs(computeEncoder, A, B, qScaleAndZeros, C, sizes);
-      [computeEncoder dispatchThreads:MTLSizeMake(N / 4 * 32, 1, M) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+      if (large_m) {
+        // 8192 bytes for the 32 x 64 float output tile, which the A tile (at most 4 KB) shares,
+        // then the 64 x 32 B tile.
+        [computeEncoder setThreadgroupMemoryLength:8192 + 64 * 32 * A.element_size() atIndex:0];
+        [computeEncoder dispatchThreadgroups:MTLSizeMake((M + 31) / 32, (N + 63) / 64, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      } else {
+        [computeEncoder dispatchThreads:MTLSizeMake(N / 4 * 32, 1, M) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+      }
 #if _CAPTURE_KERNEL
       if (getMPSProfiler().isCapturing()) {
         getMPSProfiler().stopCapture(mpsStream);
