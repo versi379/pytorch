@@ -12040,6 +12040,14 @@ class TestLinalgMPS(TestCaseMPS):
 
         torch.testing.assert_close(result_mps, result_cpu, rtol=1e-3, atol=1e-3)
 
+    @parametrize("m, k, n", [(5, 10, 5), (10, 5, 5), (5, 5, 10), (2, 19, 67), (13, 19, 67), (67, 19, 13)])
+    def test_mm_half_transposed_small_side_float_accumulation(self, m, k, n):
+        # Multiples of 1/64 in [-9, 9]: every partial sum is exact in float32, so a kernel that accumulates in float
+        # returns the exact result rounded once to half, while rounding partial sums to half loses the cancelling terms
+        a = (576 * torch.sin(torch.arange(m * k, dtype=torch.float))).round().view(m, k).div(64).half()
+        b = (576 * torch.cos(torch.arange(n * k, dtype=torch.float))).round().view(n, k).div(64).half()
+        self.assertEqual(a.to("mps") @ b.to("mps").t(), (a.float() @ b.float().t()).half(), atol=0, rtol=0)
+
 class TestSDPA(TestCaseMPS):
     def _compare_tensors(self, y, ref, tol=0.01):
         # Floor the denominator at 1e-3: below that, |ref| is at the level of

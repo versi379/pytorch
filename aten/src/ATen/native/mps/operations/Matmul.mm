@@ -614,6 +614,11 @@ bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output)
   // See https://github.com/pytorch/pytorch/issues/178056
   if (self.scalar_type() == at::ScalarType::Half && (self.size(0) <= 16 || other.size(1) <= 16) &&
       self.stride(1) == 1 && other.stride(0) == 1) {
+    // For these shapes MPSGraph also accumulates below float32 precision when K is not a multiple of 4 (seen up to
+    // K = 159; 256 leaves a margin, and for large K the metal kernel is slower)
+    if (self.size(1) % 4 != 0 && self.size(1) < 256) {
+      return true;
+    }
     int64_t self_padding = self.stride(0) - self.size(1);
     int64_t other_padding = other.stride(1) - other.size(0);
 
