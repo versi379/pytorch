@@ -35,6 +35,13 @@ static bool needs_mm_overflow_fallback(int64_t m, int64_t k, int64_t n) {
   return is_affected_gpu && k > max_mpsgraph_dim && m >= min_matrix_dim && n >= min_matrix_dim;
 }
 
+// The MPSNDArray matmul accumulates float16 linears with up to 128 rows and 16 outputs below float32 precision when
+// in_features is not a multiple of 4 (seen up to 159), like MPSGraph for the same mm; delegated to addmm/mm, they run
+// on the float-accumulating metal mm or GEMV kernels.
+static bool needs_half_small_out_fallback(const Tensor& input, int64_t m, int64_t k, int64_t n) {
+  return input.scalar_type() == kHalf && m <= 128 && n <= 16 && k % 4 != 0 && k < 256;
+}
+
 static void _mps_linear_nograph(const Tensor& input, const Tensor& weight, const Tensor& bias, Tensor& output) {
   bool is_bias_defined = bias.defined();
 
@@ -166,7 +173,9 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
 
   // See pytorch/pytorch#177116. Delegating to addmm/mm reaches the metal kernels, which
   // take the weight's real strides, so the transposed (column-major) operand costs nothing.
-  if (!is_complex && (rows == 1 || needs_mm_overflow_fallback(rows, input.size(-1), weight.size(0)))) {
+  const int64_t k = input.size(-1), n = weight.size(0);
+  if (!is_complex &&
+      (rows == 1 || needs_mm_overflow_fallback(rows, k, n) || needs_half_small_out_fallback(input, rows, k, n))) {
     const auto input_2d = input.dim() != 2 ? input.reshape({-1, input.size(-1)}) : input;
     // addmm fuses the bias and routes rank-1 shapes to the GEMV kernels. A multi-dim bias
     // cannot broadcast against the 2D result, so it is added after the reshape instead.

@@ -12048,6 +12048,13 @@ class TestLinalgMPS(TestCaseMPS):
         b = (576 * torch.cos(torch.arange(n * k, dtype=torch.float))).round().view(n, k).div(64).half()
         self.assertEqual(a.to("mps") @ b.to("mps").t(), (a.float() @ b.float().t()).half(), atol=0, rtol=0)
 
+    @parametrize("m, k, n", [(5, 10, 5), (10, 5, 5), (64, 19, 16), (64, 19, 1), (2, 129, 2)])
+    def test_linear_half_small_out_float_accumulation(self, m, k, n):
+        # The inputs of test_mm_half_transposed_small_side_float_accumulation; F.linear computes x @ w.T
+        x = (576 * torch.sin(torch.arange(m * k, dtype=torch.float))).round().view(m, k).div(64).half()
+        w = (576 * torch.cos(torch.arange(n * k, dtype=torch.float))).round().view(n, k).div(64).half()
+        self.assertEqual(F.linear(x.to("mps"), w.to("mps")), (x.float() @ w.float().t()).half(), atol=0, rtol=0)
+
 class TestSDPA(TestCaseMPS):
     def _compare_tensors(self, y, ref, tol=0.01):
         # Floor the denominator at 1e-3: below that, |ref| is at the level of
