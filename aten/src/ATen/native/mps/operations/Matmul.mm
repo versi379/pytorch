@@ -365,7 +365,19 @@ Tensor& int_mm_out_mps_impl(const Tensor& self, const Tensor& mat2, Tensor& resu
       std::in_range<int32_t>(m) && std::in_range<int32_t>(k) && std::in_range<int32_t>(n) &&
       std::in_range<int32_t>(self.stride(0)) && std::in_range<int32_t>(mat2.stride(0)) && has_mpp() &&
       lib.hasFunction(mpp_kernel);
-  const auto kernel_name = use_mpp ? mpp_kernel : self.scalar_type() == at::kByte ? "int_mm_uchar" : "int_mm_char";
+  // Up to 4 rows (decode) the tiles above compute a full 16- or 64-row tile for 1-4 real rows. Matrix-vector kernels
+  // compute only those, one per weight layout: k x n (row-major) and n x k (a row-major weight transposed).
+  const bool small_m = m <= 4 && self.scalar_type() == at::kChar && self.stride(1) == 1 && self.stride(0) % 16 == 0 &&
+      self.storage_offset() % 16 == 0;
+  const bool small_kn = small_m && mat2.stride(1) == 1 && mat2.stride(0) % 4 == 0 && mat2.storage_offset() % 4 == 0 &&
+      n % 4 == 0 && result.storage_offset() % 4 == 0;
+  const bool small_nk =
+      small_m && mat2.stride(0) == 1 && mat2.stride(1) % 16 == 0 && mat2.storage_offset() % 16 == 0 && k % 16 == 0;
+  const auto kernel_name = small_kn     ? "int_mm_small_m_kn"
+      : small_nk                        ? "int_mm_small_m_nk"
+      : use_mpp                         ? mpp_kernel
+      : self.scalar_type() == at::kByte ? "int_mm_uchar"
+                                        : "int_mm_char";
   auto stream = getCurrentMPSStream();
   auto pso = lib.getPipelineStateForFunc(kernel_name);
 
@@ -383,8 +395,16 @@ Tensor& int_mm_out_mps_impl(const Tensor& self, const Tensor& mat2, Tensor& resu
       const auto threads_per_threadgroup = use_mpp ? MTLSizeMake(128, 1, 1) : MTLSizeMake(16, 16, 1);
 
       mtl_setArgs(computeEncoder, self, mat2, result, strides, sizes);
-      [computeEncoder dispatchThreadgroups:MTLSizeMake(grid_size_x, grid_size_y, 1)
-                     threadsPerThreadgroup:threads_per_threadgroup];
+      if (small_kn) {
+        [computeEncoder dispatchThreadgroups:MTLSizeMake(at::ceil_div(n, 128u), m, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32 * 16, 1, 1)];
+      } else if (small_nk) {
+        [computeEncoder dispatchThreadgroups:MTLSizeMake(at::ceil_div(n, 16u), 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32 * 4, 1, 1)];
+      } else {
+        [computeEncoder dispatchThreadgroups:MTLSizeMake(grid_size_x, grid_size_y, 1)
+                       threadsPerThreadgroup:threads_per_threadgroup];
+      }
       getMPSProfiler().endProfileKernel(pso, stream);
     }
   });

@@ -455,6 +455,93 @@ INSTANTIATE_MM_OPS(uchar);
 INSTANTIATE_INT_MM_OP(char);
 INSTANTIATE_INT_MM_OP(uchar);
 
+// int8 matrix-vector products for M <= 4, which compute only the M real rows
+// where the tiled kernels compute a full 16- or 64-row tile.
+// mat2 laid out k x n (row-major): each lane owns 4 adjacent columns, the 16
+// simdgroups of a threadgroup each sum 1/16 of K, and the partial sums meet in
+// threadgroup memory. One threadgroup row per row of mat1.
+kernel void int_mm_small_m_kn(
+    device const char* mat1 [[buffer(0)]],
+    device const char* mat2 [[buffer(1)]],
+    device int* output [[buffer(2)]],
+    constant array<ulong2, 3>& strides [[buffer(3)]],
+    constant uint3& sizes [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint SPLIT = 16;
+  threadgroup int4 partial[SPLIT][32];
+  const uint n = (tg.x * 32 + lane) * 4;
+  const uint chunk = (sizes.y + SPLIT - 1) / SPLIT;
+  const uint k_end = min(sizes.y, (sg + 1) * chunk);
+  int4 acc = 0;
+  if (n < sizes.z) {
+    device const char* a = mat1 + tg.y * strides[0].x;
+    for (uint k = sg * chunk; k < k_end; ++k) {
+      acc += int(a[k * strides[0].y]) *
+          int4(*(device const char4*)(mat2 + k * strides[1].x + n));
+    }
+  }
+  partial[sg][lane] = acc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && n < sizes.z) {
+    int4 total = 0;
+    for (uint s = 0; s < SPLIT; ++s) {
+      total += partial[s][lane];
+    }
+    *(device int4*)(output + tg.y * strides[2].x + n) = total;
+  }
+}
+
+// mat2 laid out n x k (the transpose of a row-major weight): each simdgroup
+// owns 4 columns and its lanes read 16 contiguous bytes of each column per
+// step.
+kernel void int_mm_small_m_nk(
+    device const char* mat1 [[buffer(0)]],
+    device const char* mat2 [[buffer(1)]],
+    device int* output [[buffer(2)]],
+    constant array<ulong2, 3>& strides [[buffer(3)]],
+    constant uint3& sizes [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint R = 4;
+  const uint n0 = (tg * 4 + sg) * R;
+  if (n0 >= sizes.z) {
+    return;
+  }
+  int acc[4][R] = {};
+  for (uint k = lane * 16; k < sizes.y; k += 32 * 16) {
+    char4 w[R][4];
+    for (uint r = 0; r < R; ++r) {
+      device const char4* wp =
+          (device const char4*)(mat2 + min(n0 + r, sizes.z - 1) * strides[1].y +
+                                k);
+      for (uint c = 0; c < 4; ++c) {
+        w[r][c] = wp[c];
+      }
+    }
+    for (uint i = 0; i < sizes.x; ++i) {
+      device const char4* ap =
+          (device const char4*)(mat1 + i * strides[0].x + k);
+      for (uint c = 0; c < 4; ++c) {
+        for (uint r = 0; r < R; ++r) {
+          const int4 a = int4(ap[c]), b = int4(w[r][c]);
+          acc[i][r] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+      }
+    }
+  }
+  for (uint i = 0; i < sizes.x; ++i) {
+    for (uint r = 0; r < R; ++r) {
+      const int total = simd_sum(acc[i][r]);
+      if (lane == 0 && n0 + r < sizes.z) {
+        output[i * strides[2].x + n0 + r] = total;
+      }
+    }
+  }
+}
+
 #if C10_METAL_HAS_MPP
 
 template <int BM, int BN, int NSG>

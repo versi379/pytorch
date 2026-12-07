@@ -11540,6 +11540,14 @@ class TestLinalgMPS(TestCaseMPS):
             (torch.full((1, 32), 127, dtype=torch.int8), torch.full((32, 1), 127, dtype=torch.int8)),
         ])
 
+        # Up to 4 rows take a matrix-vector kernel for a k x n weight and for the transpose of an n x k one;
+        # sizes they don't take fall back.
+        for m in (1, 2, 3, 4):
+            for k, n in ((64, 36), (48, 20), (33, 17), (64, 260), (48, 17)):
+                cases.append((make_input((m, k), torch.int8), make_input((k, n), torch.int8)))
+                cases.append((make_input((m, k), torch.int8), make_input((n, k), torch.int8).t()))
+        cases.append((torch.full((2, 4096), -128, dtype=torch.int8), torch.full((128, 4096), -128, dtype=torch.int8).t()))
+
         for lhs, rhs in cases:
             expected = torch._int_mm(lhs, rhs)
             lhs_mps = lhs.to("mps")
@@ -11554,6 +11562,16 @@ class TestLinalgMPS(TestCaseMPS):
             returned = torch._int_mm(lhs_mps, rhs_mps, out=out)
             self.assertIs(returned, out)
             self.assertEqual(out.cpu(), expected)
+
+        # A row slice keeps the 16-byte offset the matrix-vector kernels need; an odd offset and an out= at a 4-byte
+        # offset fall back
+        lhs = make_input((5, 64), torch.int8).to("mps")
+        rhs = make_input((64, 36), torch.int8).to("mps")
+        odd = make_input((4 * 64 + 1,), torch.int8).to("mps")[1:].view(4, 64)
+        out = torch.empty(4 * 36 + 1, dtype=torch.int32, device="mps")[1:].view(4, 36)
+        for a, o in ((lhs[1:], None), (odd, None), (lhs[1:], out)):
+            actual = torch._int_mm(a, rhs) if o is None else torch._int_mm(a, rhs, out=o)
+            self.assertEqual(actual.cpu(), torch._int_mm(a.cpu(), rhs.cpu()))
 
     def test__int_mm_errors(self):
         lhs = torch.empty((3, 7), dtype=torch.int8, device="mps")
