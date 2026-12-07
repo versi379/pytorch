@@ -1,5 +1,6 @@
 # Owner(s): ["module: functorch"]
 import unittest
+from unittest import mock
 
 import torch
 import torch._dynamo
@@ -217,6 +218,24 @@ class TestOutDtypeOpDevice(TestCase):
         self.assertTrue(torch.allclose(ref, test_out))
         self.assertTrue(torch.allclose(ref, test_out_c))
 
+    @unittest.skipIf(IS_WINDOWS, "_int_mm unavailable")
+    @skipIf(not SM80OrLater, "_int_mm unavailable", device_type="cuda")
+    @skipIf(IS_FBCODE and IS_REMOTE_GPU, "cublas runtime error", device_type="cuda")
+    @skipIf(
+        not TEST_WITH_ROCM and _get_torch_cuda_version() >= (13, 0),
+        "xfail on CUDA 13 until cuBLAS adds the supported kernel",
+        device_type="cuda",
+    )
+    def test_out_dtype_int_mm_eager(self, device) -> None:
+        w = torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device)
+        x = torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device)
+
+        # Eager int8 x int8 -> int32 runs torch._int_mm, not the fallback that casts both operands to int32
+        with mock.patch.object(torch, "_int_mm", wraps=torch._int_mm) as int_mm:
+            out = out_dtype(torch.ops.aten.mm.default, torch.int32, x, w)
+        int_mm.assert_called_once()
+        self.assertEqual(out, torch.mm(x.cpu().int(), w.cpu().int()))
+
     def test_out_dtype_inductor_decomp_trace(self, device) -> None:
         def func(x, w):
             return out_dtype(torch.ops.aten.mm.default, torch.int32, x, w)
@@ -252,6 +271,7 @@ instantiate_device_type_tests(
     globals(),
     except_for="cpu",
     allow_xpu=True,
+    allow_mps=True,
 )
 
 if __name__ == '__main__':
